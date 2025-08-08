@@ -1,11 +1,13 @@
-from fastapi import FastAPI, HTTPException, Query
+import datetime
+from fastapi import FastAPI, HTTPException, Query, Request
 import json
 from pydantic import BaseModel
 from typing import Optional
-import os
+import os,jwt
 import bcrypt
 from dotenv import load_dotenv
 from cryptography.fernet import Fernet
+from authMiddleware import require_jwt_token
 
 load_dotenv()
 
@@ -29,10 +31,14 @@ def decrypt_snippet(snippet):
     }
 
 def load_data():
-    seed_Data = "seedData.json"
-    with open(seed_Data, "r") as file:
-        data = json.load(file)
-    return data
+    data_file = "data.json"
+    if not os.path.exists(data_file):
+        # First-time fallback to seed data
+        seed_data = "seedData.json"
+        with open(seed_data, "r") as file:
+            return json.load(file)
+    with open(data_file, "r") as file:
+        return json.load(file)
 
 def save_data(data):
     file_name = "data.json"
@@ -47,6 +53,7 @@ class Snippet(BaseModel):
 
 @app.get("/snippets")
 def get_all_snippets(lang: Optional[str] = None):
+    data = load_data()
     language = lang
     if language is not None:
         return [
@@ -58,13 +65,16 @@ def get_all_snippets(lang: Optional[str] = None):
 
 @app.get("/snippets/{snippet_id}")
 def get_snippets_id(snippet_id: int):
+    data = load_data()
     for snippet in data:
         if snippet.get("id") == snippet_id:
             return decrypt_snippet(snippet)
     return {"error": "Snippet not found"}
 
 @app.post("/snippets")
-def create_snippet(snippet: Snippet):
+@require_jwt_token
+async def create_snippet(request: Request, snippet: Snippet):
+    data = load_data()
     encrypted_code = fernet.encrypt(snippet.code.encode()).decode()  # decode to string for JSON
     new_snippet = {
         "id": len(data) + 1,
@@ -75,24 +85,6 @@ def create_snippet(snippet: Snippet):
     save_data(data)
     return new_snippet
 
-@app.delete("/snippets/{snippet_id}")
-def delete_snippet(snippet_id: int):
-    global data
-    updated_data = []
-    found = False
-    for snippet in data:
-        if snippet.get("id") == snippet_id:
-            found = True  
-        else:
-            updated_data.append(snippet)
-
-    if found == False:
-        return {"error": f"Snippet with ID {snippet_id} not found"}
-    data = updated_data
-    save_data(updated_data)
-
-    return {"message": f"Snippet with ID {snippet_id} deleted successfully"}
-
 class User(BaseModel):
     email: str
     password: str
@@ -100,7 +92,7 @@ class User(BaseModel):
 def hash_password(password: str) -> str:
     salt = bcrypt.gensalt()
     hashed = bcrypt.hashpw(password.encode(), salt)
-    return hashed.decode()
+    return hashed.decode('utf-8')
 
 @app.post("/user")
 def create_user(user: User):
@@ -124,21 +116,29 @@ def create_user(user: User):
 
     return {"message": f"User {user.email} created successfully"}
 
-@app.get("/user")
-def get_user(email: str = Query(...), password: str = Query(...)): # Query parameters for email and password
-    if not os.path.exists("users.json"):# Check if users.json exists
+@app.post("/login")
+def login_user(user: User):
+    if not os.path.exists("users.json"):
         raise HTTPException(status_code=404, detail="No users found")
-
     with open("users.json", "r") as f:
         users = json.load(f)
 
-    for user in users:
-        if user["email"] == email and bcrypt.checkpw(password.encode(), user["password"].encode()): # Check if email and password match
-            # Return user information without password
-            return {"You have logged into user ": user["email"]}  
+    # Find user by email
+    db_user = next((u for u in users if u["email"] == user.email), None)
+    if not db_user:
+        raise HTTPException(status_code=404, detail="User not found")
 
-    raise HTTPException(status_code=401, detail="Invalid email or password")
-    
+    if not bcrypt.checkpw(user.password.encode(), db_user["password"].encode()):
+        raise HTTPException(status_code=401, detail="Invalid password")
+
+    secret = os.getenv('JWT_SECRET')
+    if not secret:
+        raise HTTPException(status_code=500, detail="JWT_SECRET not set")
+
+    payload = {'email': user.email, "exp": datetime.datetime.now(tz=datetime.timezone.utc) + datetime.timedelta(hours=24)}
+    encoded_jwt = jwt.encode(payload, secret, algorithm="HS256")
+    return {"access_token": encoded_jwt, "token_type": "bearer"}
+
 
 
 
